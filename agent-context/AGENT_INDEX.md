@@ -119,7 +119,7 @@ Top-level files are universal singletons; plural folders hold variable-count ite
 | Executor pipeline | `src/pyresilience/_executor.py` | `domains/executor-pipeline.md` |
 | Retry, retry budget, `retry_on_result`, `delay_func` | `src/pyresilience/_executor.py`, `_retry_budget.py`, `_types.py` | `domains/retry.md` |
 | Circuit breaker (consecutive, sliding window) | `src/pyresilience/_circuit_breaker.py` | `domains/circuit-breaker.md` |
-| Timeout (thread pool sync, `wait_for` async), overall deadline, stream idle timeout | `src/pyresilience/_executor.py`, `_stream.py` | `domains/executor-pipeline.md` |
+| Timeout (thread pool sync, `wait_for` async), overall deadline, nested deadline inheritance, stream idle timeout | `src/pyresilience/_executor.py`, `_deadline.py`, `_stream.py` | `domains/executor-pipeline.md` |
 | Bulkhead, result cache | `_bulkhead.py`, `_cache.py` | `architecture.md`, `domains/executor-pipeline.md` |
 | Rate limiting (plain, weighted, multi-limit, server feedback) | `_rate_limiter.py`, `_limiter_core.py`, `_weighted_limiter.py` | `domains/rate-limiting.md` |
 | Fallback handler, alternatives, cooldown | `_fallback.py` | `domains/fallback.md` |

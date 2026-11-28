@@ -185,9 +185,12 @@ class TestDeadlineAndBulkheadWait:
         # with it the slot) comes after the deadline of the failing call.
         holder = threading.Thread(target=call, args=("holder", True))
         holder.start()
+        # The failing call's wait for the slot is bounded by its own deadline, so
+        # it stops there; the holder's call ends at its own (later) deadline. Only
+        # then may the worker blocking inside the holder's attempt be released.
         caller.join(timeout=10.0)
-        release_holder.set()
         holder.join(timeout=10.0)
+        release_holder.set()
 
         assert isinstance(outcomes["holder"], ResilienceTimeoutError)
         assert isinstance(outcomes["failing"], ResilienceTimeoutError)

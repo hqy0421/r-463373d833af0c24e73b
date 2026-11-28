@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Type, Union
 
 from pyresilience._bulkhead import AsyncBulkhead, Bulkhead
 from pyresilience._cache import _SENTINEL, AsyncResultCache, ResultCache
+from pyresilience._deadline import deadline_var
 from pyresilience._events import _emit
 from pyresilience._exceptions import (
     BulkheadFullError,
@@ -51,6 +52,8 @@ from pyresilience._types import (
 from pyresilience._weighted_limiter import _AsyncWeightedRateLimiter, _WeightedRateLimiter
 
 if TYPE_CHECKING:
+    import contextvars
+
     from pyresilience._circuit_breaker import CircuitBreaker
     from pyresilience._retry_budget import RetryBudget
 
@@ -183,6 +186,29 @@ def _compute_delay(retry_cfg: RetryConfig, attempt: int) -> float:
         base_delay = delay
         delay = max(base_delay * 0.1, _random() * delay)
     return delay
+
+
+def _effective_deadline(
+    own_total: float,
+) -> Optional[contextvars.Token[tuple[float, float]]]:
+    """Bind this call's effective deadline in the current context.
+
+    The effective deadline is the earlier of the call's own total budget and
+    the deadline inherited from an enclosing resilient call, so a nested
+    protected call never outlives the outer one's budget. Returns the token
+    to reset afterwards (also on exceptions and cancellation), or None when
+    no deadline applies.
+    """
+    inherited = deadline_var.get()
+    if own_total > 0:
+        now = time.monotonic()
+        if 0.0 < inherited[0] < now + own_total:
+            return deadline_var.set((inherited[0], max(0.0, round(inherited[0] - now, 3))))
+        return deadline_var.set((now + own_total, own_total))
+    if inherited[0] > 0:
+        now = time.monotonic()
+        return deadline_var.set((inherited[0], max(0.0, round(inherited[0] - now, 3))))
+    return None
 
 
 class _SyncExecutor:
@@ -318,9 +344,13 @@ class _SyncExecutor:
         if _tracking:
             _track_call_start()
 
+        # A nested call inherits the enclosing call's remaining total deadline
+        token = _effective_deadline(self._timeout_total)
         try:
             return self._entry(func, func_name, *args, **kwargs)
         finally:
+            if token is not None:
+                deadline_var.reset(token)
             if _tracking:
                 _track_call_end()
 
@@ -382,14 +412,16 @@ class _SyncExecutor:
         func_name: str,
         listeners: list[ResilienceListener],
         cause: Optional[BaseException],
+        budget: float,
     ) -> Any:
         """Stop retrying because the overall deadline is spent: fall back or raise."""
-        total = self._timeout_total
         has_listeners = self._has_listeners
         # An attempt that ran into the deadline has already reported its timeout
         if has_listeners and not isinstance(cause, ResilienceTimeoutError):
-            _emit(listeners, EventType.TIMEOUT, func_name, detail=f"exceeded total {total}s budget")
-        err = ResilienceTimeoutError(f"{func_name} exceeded total timeout budget of {total}s")
+            _emit(
+                listeners, EventType.TIMEOUT, func_name, detail=f"exceeded total {budget}s budget"
+            )
+        err = ResilienceTimeoutError(f"{func_name} exceeded total timeout budget of {budget}s")
         err.__cause__ = cause
         fallback_cfg = self._fallback_cfg
         if fallback_cfg is not None:
@@ -410,6 +442,8 @@ class _SyncExecutor:
         has_listeners = self._has_listeners
         fallback_cfg = self._fallback_cfg
         cache = self._cache
+        # Effective deadline of this call (0.0 = none); set by execute()
+        deadline, budget = deadline_var.get()
 
         # Cache check — fast path for repeated calls
         cache_key: Any = None
@@ -470,21 +504,29 @@ class _SyncExecutor:
                         )
                     raise RateLimitExceededError("Rate limit exceeded")
 
-            # Bulkhead
+            # Bulkhead — the wait for a slot is bounded by the effective deadline
             bulkhead = self._bulkhead
-            if bulkhead is not None and not bulkhead.acquire():
-                if has_listeners:
-                    _emit(listeners, EventType.BULKHEAD_REJECTED, func_name)
-                if fallback_cfg is not None:
+            if bulkhead is not None:
+                if deadline:
+                    acquired = bulkhead.acquire(deadline - time.monotonic())
+                else:
+                    acquired = bulkhead.acquire()
+                if not acquired:
                     if has_listeners:
-                        _emit(listeners, EventType.FALLBACK_USED, func_name)
-                    return _apply_fallback(fallback_cfg, BulkheadFullError("Bulkhead full"))
-                raise BulkheadFullError("Bulkhead full")
+                        _emit(listeners, EventType.BULKHEAD_REJECTED, func_name)
+                    if fallback_cfg is not None:
+                        if has_listeners:
+                            _emit(listeners, EventType.FALLBACK_USED, func_name)
+                        return _apply_fallback(fallback_cfg, BulkheadFullError("Bulkhead full"))
+                    raise BulkheadFullError("Bulkhead full")
 
             # Track whether we currently hold the bulkhead slot
             bulkhead_held = [bulkhead is not None]
 
             try:
+                if deadline and time.monotonic() >= deadline:
+                    # The deadline is already spent: no new real attempt starts
+                    return self._on_total_timeout(func_name, listeners, None, budget)
                 # Fast path: no retry, no timeout — direct call
                 if self._fast_path:
                     result = self._execute_direct(
@@ -499,6 +541,8 @@ class _SyncExecutor:
                         circuit_breaker,
                         bulkhead,
                         bulkhead_held,
+                        deadline,
+                        budget,
                         *args,
                         **kwargs,
                     )
@@ -590,6 +634,8 @@ class _SyncExecutor:
         circuit_breaker: Optional[CircuitBreaker],
         bulkhead: Optional[Bulkhead],
         bulkhead_held: list[bool],
+        deadline: float,
+        budget: float,
         *args: Any,
         **kwargs: Any,
     ) -> Any:
@@ -608,30 +654,28 @@ class _SyncExecutor:
         track_duration = circuit_breaker is not None and slow_call_duration > 0
         last_exc: Optional[Exception] = None
         call_start: float = 0.0
-        # Overall deadline shared by all attempts and retry waits (0.0 = none)
+        # Per-attempt limit; the overall deadline comes in as a parameter and
+        # already includes any budget inherited from an enclosing call
         timeout_seconds: float = 0.0
-        deadline: float = 0.0
         if has_timeout:
             timeout_seconds = self._timeout_seconds
-            if self._timeout_total > 0:
-                deadline = time.monotonic() + self._timeout_total
 
         for attempt in range(1, max_attempts + 1):
-            if attempt > 1:
-                # Re-check circuit breaker before retry attempts
-                if circuit_breaker is not None and not circuit_breaker.allow_request():
+            # Re-check circuit breaker before retry attempts
+            if attempt > 1 and circuit_breaker is not None and not circuit_breaker.allow_request():
+                if has_listeners:
+                    _emit(listeners, EventType.CIRCUIT_OPEN, func_name)
+                err = CircuitOpenError("Circuit breaker is open")
+                if fallback_cfg is not None and isinstance(err, fallback_on):
                     if has_listeners:
-                        _emit(listeners, EventType.CIRCUIT_OPEN, func_name)
-                    err = CircuitOpenError("Circuit breaker is open")
-                    if fallback_cfg is not None and isinstance(err, fallback_on):
-                        if has_listeners:
-                            _emit(listeners, EventType.FALLBACK_USED, func_name)
-                        return _apply_fallback(fallback_cfg, err)
-                    raise err
+                        _emit(listeners, EventType.FALLBACK_USED, func_name)
+                    return _apply_fallback(fallback_cfg, err)
+                raise err
 
-                if deadline and time.monotonic() >= deadline:
-                    # The retry sleep or the wait for a bulkhead slot overshot the deadline
-                    return self._on_total_timeout(func_name, listeners, last_exc)
+            if deadline and time.monotonic() >= deadline:
+                # The retry sleep or the wait for a bulkhead slot overshot the
+                # deadline: no new real attempt starts after it
+                return self._on_total_timeout(func_name, listeners, last_exc, budget)
 
             try:
                 if track_duration:
@@ -645,7 +689,14 @@ class _SyncExecutor:
                         if not timeout_per_attempt or remaining < attempt_timeout:
                             attempt_timeout = round(remaining, 3)
                     result = self._execute_with_timeout(
-                        func, func_name, listeners, attempt_timeout, *args, **kwargs
+                        func,
+                        func_name,
+                        listeners,
+                        attempt_timeout,
+                        bulkhead,
+                        bulkhead_held,
+                        *args,
+                        **kwargs,
                     )
                 else:
                     result = func(*args, **kwargs)
@@ -695,7 +746,11 @@ class _SyncExecutor:
                                 bulkhead_held[0] = False
                             time.sleep(delay)
                             if bulkhead is not None and not bulkhead_held[0]:
-                                if not bulkhead.acquire():
+                                if deadline:
+                                    reacquired = bulkhead.acquire(deadline - time.monotonic())
+                                else:
+                                    reacquired = bulkhead.acquire()
+                                if not reacquired:
                                     raise BulkheadFullError("Bulkhead full")
                                 bulkhead_held[0] = True
                         continue
@@ -781,7 +836,7 @@ class _SyncExecutor:
                         # No time left for another attempt: stop instead of sleeping
                         if retry_budget is not None:
                             retry_budget.refund()
-                        return self._on_total_timeout(func_name, listeners, exc)
+                        return self._on_total_timeout(func_name, listeners, exc, budget)
                     if has_listeners:
                         _emit(
                             listeners,
@@ -797,7 +852,14 @@ class _SyncExecutor:
                         bulkhead_held[0] = False
                     time.sleep(delay)
                     if bulkhead is not None and not bulkhead_held[0]:
-                        if not bulkhead.acquire():
+                        if deadline:
+                            reacquired = bulkhead.acquire(deadline - time.monotonic())
+                        else:
+                            reacquired = bulkhead.acquire()
+                        if not reacquired:
+                            if deadline and time.monotonic() >= deadline:
+                                # The wait for the slot was cut off by the deadline
+                                return self._on_total_timeout(func_name, listeners, exc, budget)
                             raise BulkheadFullError("Bulkhead full") from exc
                         bulkhead_held[0] = True
                     continue
@@ -841,20 +903,51 @@ class _SyncExecutor:
         func_name: str,
         listeners: list[ResilienceListener],
         timeout_seconds: float,
+        bulkhead: Optional[Bulkhead],
+        bulkhead_held: list[bool],
         *args: Any,
         **kwargs: Any,
     ) -> Any:
         thread_id_holder: list[int] = []
+        # The worker thread gets the call's deadline context, so a nested
+        # resilient call made by func sees the same effective deadline
+        deadline_ctx = deadline_var.get()
+        # A timed-out worker that keeps running keeps its bulkhead slot until
+        # it exits; handoff_lock decides exactly once who releases the slot
+        handoff_lock = threading.Lock()
+        worker_done = [False]
+        slot_handoff = [False]
 
         def _wrapper() -> Any:
             thread_id_holder.append(threading.get_ident())
-            return func(*args, **kwargs)
+            token = deadline_var.set(deadline_ctx)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                deadline_var.reset(token)
+                if bulkhead is not None:
+                    with handoff_lock:
+                        worker_done[0] = True
+                        release = slot_handoff[0]
+                    if release:
+                        bulkhead.release()
 
         future = self._timeout_pool.submit(_wrapper)
         try:
             return future.result(timeout=timeout_seconds)
+        except ResilienceTimeoutError:
+            # Raised by func itself (e.g. a nested call's own deadline): let it
+            # through instead of mislabeling it as this call's attempt timeout
+            raise
         except (TimeoutError, FuturesTimeoutError) as exc:
-            future.cancel()
+            cancelled = future.cancel()
+            if bulkhead is not None and bulkhead_held[0] and not cancelled:
+                with handoff_lock:
+                    if not worker_done[0]:
+                        # The worker is still running: it holds the slot until
+                        # it exits, so the bulkhead count stays honest
+                        slot_handoff[0] = True
+                        bulkhead_held[0] = False
             # Best-effort: try to interrupt the running thread (CPython only).
             # This raises ResilienceTimeoutError at the next Python bytecode
             # boundary. Will NOT interrupt blocking C extensions.
@@ -1008,9 +1101,13 @@ class _AsyncExecutor:
         if _tracking:
             _track_call_start()
 
+        # A nested call inherits the enclosing call's remaining total deadline
+        token = _effective_deadline(self._timeout_total)
         try:
             return await self._entry(func, func_name, *args, **kwargs)
         finally:
+            if token is not None:
+                deadline_var.reset(token)
             if _tracking:
                 _track_call_end()
 
@@ -1072,14 +1169,16 @@ class _AsyncExecutor:
         func_name: str,
         listeners: list[ResilienceListener],
         cause: Optional[BaseException],
+        budget: float,
     ) -> Any:
         """Stop retrying because the overall deadline is spent: fall back or raise."""
-        total = self._timeout_total
         has_listeners = self._has_listeners
         # An attempt that ran into the deadline has already reported its timeout
         if has_listeners and not isinstance(cause, ResilienceTimeoutError):
-            _emit(listeners, EventType.TIMEOUT, func_name, detail=f"exceeded total {total}s budget")
-        err = ResilienceTimeoutError(f"{func_name} exceeded total timeout budget of {total}s")
+            _emit(
+                listeners, EventType.TIMEOUT, func_name, detail=f"exceeded total {budget}s budget"
+            )
+        err = ResilienceTimeoutError(f"{func_name} exceeded total timeout budget of {budget}s")
         err.__cause__ = cause
         fallback_cfg = self._fallback_cfg
         if fallback_cfg is not None:
@@ -1100,6 +1199,8 @@ class _AsyncExecutor:
         has_listeners = self._has_listeners
         fallback_cfg = self._fallback_cfg
         cache = self._cache
+        # Effective deadline of this call (0.0 = none); set by execute()
+        deadline, budget = deadline_var.get()
 
         # Cache check
         cache_key: Any = None
@@ -1160,23 +1261,31 @@ class _AsyncExecutor:
                         )
                     raise RateLimitExceededError("Rate limit exceeded")
 
-            # Bulkhead
+            # Bulkhead — the wait for a slot is bounded by the effective deadline
             bulkhead = self._bulkhead
-            if bulkhead is not None and not await bulkhead.acquire():
-                if has_listeners:
-                    _emit(listeners, EventType.BULKHEAD_REJECTED, func_name)
-                if fallback_cfg is not None:
+            if bulkhead is not None:
+                if deadline:
+                    acquired = await bulkhead.acquire(deadline - time.monotonic())
+                else:
+                    acquired = await bulkhead.acquire()
+                if not acquired:
                     if has_listeners:
-                        _emit(listeners, EventType.FALLBACK_USED, func_name)
-                    return await _apply_fallback_async(
-                        fallback_cfg, BulkheadFullError("Bulkhead full")
-                    )
-                raise BulkheadFullError("Bulkhead full")
+                        _emit(listeners, EventType.BULKHEAD_REJECTED, func_name)
+                    if fallback_cfg is not None:
+                        if has_listeners:
+                            _emit(listeners, EventType.FALLBACK_USED, func_name)
+                        return await _apply_fallback_async(
+                            fallback_cfg, BulkheadFullError("Bulkhead full")
+                        )
+                    raise BulkheadFullError("Bulkhead full")
 
             # Track whether we currently hold the bulkhead slot
             bulkhead_held = [bulkhead is not None]
 
             try:
+                if deadline and time.monotonic() >= deadline:
+                    # The deadline is already spent: no new real attempt starts
+                    return await self._on_total_timeout(func_name, listeners, None, budget)
                 if self._fast_path:
                     result = await self._execute_direct(
                         func, func_name, listeners, has_listeners, circuit_breaker, *args, **kwargs
@@ -1190,6 +1299,8 @@ class _AsyncExecutor:
                         circuit_breaker,
                         bulkhead,
                         bulkhead_held,
+                        deadline,
+                        budget,
                         *args,
                         **kwargs,
                     )
@@ -1281,6 +1392,8 @@ class _AsyncExecutor:
         circuit_breaker: Optional[CircuitBreaker],
         bulkhead: Optional[AsyncBulkhead],
         bulkhead_held: list[bool],
+        deadline: float,
+        budget: float,
         *args: Any,
         **kwargs: Any,
     ) -> Any:
@@ -1299,30 +1412,28 @@ class _AsyncExecutor:
         track_duration = circuit_breaker is not None and slow_call_duration > 0
         last_exc: Optional[Exception] = None
         call_start: float = 0.0
-        # Overall deadline shared by all attempts and retry waits (0.0 = none)
+        # Per-attempt limit; the overall deadline comes in as a parameter and
+        # already includes any budget inherited from an enclosing call
         timeout_seconds: float = 0.0
-        deadline: float = 0.0
         if has_timeout:
             timeout_seconds = self._timeout_seconds
-            if self._timeout_total > 0:
-                deadline = time.monotonic() + self._timeout_total
 
         for attempt in range(1, max_attempts + 1):
-            if attempt > 1:
-                # Re-check circuit breaker before retry attempts
-                if circuit_breaker is not None and not circuit_breaker.allow_request():
+            # Re-check circuit breaker before retry attempts
+            if attempt > 1 and circuit_breaker is not None and not circuit_breaker.allow_request():
+                if has_listeners:
+                    _emit(listeners, EventType.CIRCUIT_OPEN, func_name)
+                err = CircuitOpenError("Circuit breaker is open")
+                if fallback_cfg is not None and isinstance(err, fallback_on):
                     if has_listeners:
-                        _emit(listeners, EventType.CIRCUIT_OPEN, func_name)
-                    err = CircuitOpenError("Circuit breaker is open")
-                    if fallback_cfg is not None and isinstance(err, fallback_on):
-                        if has_listeners:
-                            _emit(listeners, EventType.FALLBACK_USED, func_name)
-                        return await _apply_fallback_async(fallback_cfg, err)
-                    raise err
+                        _emit(listeners, EventType.FALLBACK_USED, func_name)
+                    return await _apply_fallback_async(fallback_cfg, err)
+                raise err
 
-                if deadline and time.monotonic() >= deadline:
-                    # The retry sleep or the wait for a bulkhead slot overshot the deadline
-                    return await self._on_total_timeout(func_name, listeners, last_exc)
+            if deadline and time.monotonic() >= deadline:
+                # The retry sleep or the wait for a bulkhead slot overshot the
+                # deadline: no new real attempt starts after it
+                return await self._on_total_timeout(func_name, listeners, last_exc, budget)
 
             try:
                 if track_duration:
@@ -1339,6 +1450,11 @@ class _AsyncExecutor:
                         result = await asyncio.wait_for(
                             func(*args, **kwargs), timeout=effective_timeout
                         )
+                    except ResilienceTimeoutError:
+                        # Raised by func itself (e.g. a nested call's own
+                        # deadline): let it through instead of mislabeling it
+                        # as this call's attempt timeout
+                        raise
                     except asyncio.TimeoutError as exc:
                         if has_listeners:
                             _emit(
@@ -1398,7 +1514,11 @@ class _AsyncExecutor:
                                 bulkhead_held[0] = False
                             await asyncio.sleep(delay)
                             if bulkhead is not None and not bulkhead_held[0]:
-                                if not await bulkhead.acquire():
+                                if deadline:
+                                    reacquired = await bulkhead.acquire(deadline - time.monotonic())
+                                else:
+                                    reacquired = await bulkhead.acquire()
+                                if not reacquired:
                                     raise BulkheadFullError("Bulkhead full")
                                 bulkhead_held[0] = True
                         continue
@@ -1483,7 +1603,7 @@ class _AsyncExecutor:
                         # No time left for another attempt: stop instead of sleeping
                         if retry_budget is not None:
                             retry_budget.refund()
-                        return await self._on_total_timeout(func_name, listeners, exc)
+                        return await self._on_total_timeout(func_name, listeners, exc, budget)
                     if has_listeners:
                         _emit(
                             listeners,
@@ -1499,7 +1619,16 @@ class _AsyncExecutor:
                         bulkhead_held[0] = False
                     await asyncio.sleep(delay)
                     if bulkhead is not None and not bulkhead_held[0]:
-                        if not await bulkhead.acquire():
+                        if deadline:
+                            reacquired = await bulkhead.acquire(deadline - time.monotonic())
+                        else:
+                            reacquired = await bulkhead.acquire()
+                        if not reacquired:
+                            if deadline and time.monotonic() >= deadline:
+                                # The wait for the slot was cut off by the deadline
+                                return await self._on_total_timeout(
+                                    func_name, listeners, exc, budget
+                                )
                             raise BulkheadFullError("Bulkhead full") from exc
                         bulkhead_held[0] = True
                     continue

@@ -141,11 +141,30 @@ Total: 30s max
 
 When the time left cannot cover the next retry wait, the call stops retrying at once and raises `ResilienceTimeoutError`, chained from the last error. It does not sleep past the deadline. The same applies to `per_attempt=False`. A fallback is used instead when `fallback_on` matches the timeout or the error that was being retried; a handler set up for the retried error receives that error.
 
-Two details: an attempt that is cut short by the deadline emits one `TIMEOUT` event, whose detail names the time the attempt really had. And with a bulkhead, the wait for a slot after a retry sleep is bounded by `BulkheadConfig.max_wait`, not by the deadline; if the deadline has passed when the slot is granted, the call stops without another attempt.
+Two details: an attempt that is cut short by the deadline emits one `TIMEOUT` event, whose detail names the time the attempt really had. And with a bulkhead, the wait for a slot — before the first attempt or after a retry sleep — ends at the earlier of `BulkheadConfig.max_wait` and the deadline; if the deadline has passed when the slot is granted, the call stops without another attempt.
 
 With `retry_on_result`, the last result is returned when the budget runs out, as it is when attempts run out.
 
-The deadline covers the attempts and the retry waits. It does not cover the wait for rate-limit capacity or a bulkhead slot before the first attempt, and it does not bound [fallback alternatives](fallback.md): give an alternative its own `@resilient(timeout=...)`.
+The deadline covers the attempts, the retry waits and the wait for a bulkhead slot. It does not cover the wait for rate-limit capacity, and it does not bound [fallback alternatives](fallback.md): give an alternative its own `@resilient(timeout=...)`.
+
+### Nested Deadlines
+
+A protected call made inside another protected call inherits the remaining budget of the enclosing call's total deadline. The inner call's effective deadline is the earlier of its own total deadline and the inherited one:
+
+```python
+@resilient(retry=RetryConfig(max_attempts=5, delay=2.0))
+def inner() -> str:
+    return call_inner_service()
+
+@resilient(timeout=TimeoutConfig(seconds=5.0, total_seconds=1.0))
+def outer() -> str:
+    ...
+    return inner()   # bounded by the time left of the outer 1s budget
+```
+
+If the outer call has 100ms left when it calls `inner()`, the inner call does not start its 2s retry sleep: it stops at the inherited deadline and raises `ResilienceTimeoutError` (or answers with its fallback right away). Bulkhead waits, retry sleeps and the start of new attempts all follow the effective deadline, and an inner call without any timeout configuration still stops at the outer deadline. A nested call's `ResilienceTimeoutError` propagates through the outer call unchanged instead of being reported as the outer call's own attempt timeout.
+
+Inheritance is per call chain: independent calls see no deadline, and the context is cleared when a call returns, raises or is cancelled.
 
 ### Stream Idle Timeout
 

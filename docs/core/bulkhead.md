@@ -58,7 +58,9 @@ def call_api() -> dict:
     return requests.get("https://api.example.com").json()
 ```
 
-Callers wait up to 5 seconds for a slot. If no slot opens, `BulkheadFullError` is raised.
+Callers wait up to 5 seconds for a slot. If no slot opens, `BulkheadFullError` is raised. When the call runs under a total deadline (its own or [inherited from an enclosing call](timelimiter.md#nested-deadlines)), the wait ends at the earlier of `max_wait` and the deadline.
+
+A sync call whose attempt times out but keeps running in the background — a thread cannot be killed — keeps its slot until the worker actually exits, so the concurrency count stays honest.
 
 ### With Fallback
 

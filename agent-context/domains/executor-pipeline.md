@@ -73,18 +73,19 @@ Not applicable.
 |---|---|
 | `src/pyresilience/_decorator.py` | `resilient`: builds `ResilienceConfig`, chooses executor, wraps with `functools.wraps` |
 | `src/pyresilience/_executor.py` | `_SyncExecutor`, `_AsyncExecutor`, `_compute_delay`, `shutdown`, `enable_in_flight_tracking`, `get_in_flight_count`, `_interrupt_thread` |
+| `src/pyresilience/_deadline.py` | `deadline_var`: per-call `(absolute monotonic deadline, budget seconds)` contextvar shared by nested resilient calls; `(0.0, 0.0)` means none |
 | `src/pyresilience/_events.py` | `_emit` |
 | `src/pyresilience/_fallback.py` | `_apply_fallback(_async)`, `_FallbackRouter` (`fallback.md`) |
 | `src/pyresilience/_parts.py` | `_Parts`, `_build_parts`: breaker, limiter, retry budget, router built once per executor or per registry name (`shared-state.md`) |
 | `src/pyresilience/_stream.py` | idle-timeout iterator wrappers; each sync stream is read by its own daemon thread (not the timeout pool) that runs in `contextvars.copy_context()` taken at the first `next()`, so the stream body sees the caller's context variables; `with` / `async with` are forwarded |
 | `src/pyresilience/_registry.py` | `ResilienceRegistry`: `register`, `set_default`, `get`, `get_or_default`, `decorator`, `get_executor`, `names`, `unregister`, `clear` |
 | `src/pyresilience/_health.py` | `health_check` |
-| `src/pyresilience/_bulkhead.py` | `Bulkhead` (lock+counter, or semaphore when `max_wait > 0`), `AsyncBulkhead` (semaphore re-created per event loop) |
+| `src/pyresilience/_bulkhead.py` | `Bulkhead` (lock+counter, or semaphore when `max_wait > 0`), `AsyncBulkhead` (semaphore re-created per event loop); `acquire(max_wait)` takes an optional per-call cap that only shortens the wait, never creates one (used for the effective deadline) |
 | `src/pyresilience/_rate_limiter.py` | `RateLimiter`, `AsyncRateLimiter` (integer-nanosecond token bucket; polls with 10 ms sleeps when `max_wait > 0`); weighted variant in `rate-limiting.md` |
 | `src/pyresilience/_cache.py` | `ResultCache`, `AsyncResultCache` (LRU via `OrderedDict`, TTL, hits/misses stats, per-key locks) |
 | `src/pyresilience/_logging.py` | `resilience_context`, `call_id_var`, listeners |
 
-### Executor internals added in 0.5.0 (both executors, same names)
+### Executor internals (both executors, same names)
 
 Verified in `src/pyresilience/_executor.py`.
 
@@ -92,13 +93,16 @@ Verified in `src/pyresilience/_executor.py`.
 |---|---|
 | `__init__(config, shared=None, state_key="")` | `shared` is a `_Parts` from the registry; without it the executor calls `_build_parts(config, state_key)`. Circuit breaker, limiter, retry budget and router come from the parts; bulkhead and cache are built per executor |
 | `_entry` | Chosen once in `__init__`: `_execute_routed` when a fallback router exists, else `_execute_stream` when `TimeoutConfig.stream_idle_seconds` is set, else `_execute_core`. `execute()` calls `self._entry` |
-| `_execute_core` | The pipeline of the State Model section (cache, breaker, limiter, bulkhead, retry loop) |
+| `_effective_deadline(own_total)` | Module function called by `execute()`: sets `deadline_var` to the earlier of the inherited deadline and `now + own_total` (storing the remaining budget as the second tuple element) and returns the token; `execute()` resets it in a `finally`, so exceptions and cancellation clear the context. Returns `None` when there is no deadline to set |
+| `_execute_core` | The pipeline of the State Model section (cache, breaker, limiter, bulkhead, retry loop). Reads `deadline_var` once, caps the bulkhead acquire with the remaining time, and when the deadline is already spent goes straight to `_on_total_timeout` without a real attempt |
 | `_execute_stream` | Runs the core, then wraps an iterator or async iterator result with the idle limit |
 | `_execute_routed` | Runs `_FallbackRouter.run_sync` / `run_async` around `_execute_core`; wraps streams afterwards; the executor's own `_fallback_cfg` and `_fallback_on` are cleared when a router exists. When a cache is configured and `router.primary_cooling()` is true, the cache is looked up first (CACHE_HIT returns the cached value; a miss goes on to the router and is reported as CACHE_MISS through `on_primary_skipped` right before a fallback answers, or by the core when the primary is called after all, so one call reports one miss), so the cache stays first while the primary is skipped |
 | `_timeout_total` | Overall deadline in seconds: `TimeoutConfig.seconds` when `per_attempt=False`, else `total_seconds`, else 0 (none) |
-| `_on_total_timeout(func_name, listeners, cause)` | Called by the retry loops when the deadline is spent: emits `TIMEOUT` ("exceeded total ... budget") unless the last attempt itself timed out and already reported it, then fallback if `fallback_on` matches the timeout error or its cause (`_fallback_match`; the handler receives the matched error, the `FALLBACK_USED` event still carries the timeout error), else `FAILURE` and raises `ResilienceTimeoutError` with `__cause__` set to the last error |
+| `_on_total_timeout(func_name, listeners, cause, budget)` | Called by the retry loops when the deadline is spent: emits `TIMEOUT` ("exceeded total ... budget") unless the last attempt itself timed out and already reported it, then fallback if `fallback_on` matches the timeout error or its cause (`_fallback_match`; the handler receives the matched error, the `FALLBACK_USED` event still carries the timeout error), else `FAILURE` and raises `ResilienceTimeoutError` with `__cause__` set to the last error. `budget` is the seconds the call had at entry (its own or inherited), used in the message |
 | `_on_rate_limited(func_name, listeners, blocker)` | Rejection path of the weighted limiter (`rate-limiting.md`) |
-| deadline in `_execute_with_retry` | `deadline = monotonic() + _timeout_total`; each attempt gets `min(seconds, time left)`; a retry wait that cannot fit in the time left ends in `_on_total_timeout` |
+| deadline in `_execute_with_retry` | `deadline, budget` arrive from `_execute_core` (the effective values from `deadline_var`, not recomputed); each attempt gets `min(seconds, time left)`; a retry wait or a bulkhead re-acquire that cannot fit in the time left ends in `_on_total_timeout` |
+| nested timeout passthrough | In sync `_execute_with_timeout` and the async `wait_for` block, a `ResilienceTimeoutError` raised by func itself (a nested call's deadline) is re-raised unchanged before the generic `TimeoutError` handler, so it is not mislabeled as this call's attempt timeout (`ResilienceTimeoutError` is a builtin `TimeoutError`) |
+| bulkhead slot handoff (sync `_execute_with_timeout`) | The pool worker re-sets `deadline_var` (pool threads do not inherit context). On a real timeout with the worker still running, `handoff_lock` + `worker_done`/`slot_handoff` decide exactly once (against the retry loop's `finally`) who releases the slot: the worker keeps it until it exits |
 
 <!-- /agent-updatable -->
 

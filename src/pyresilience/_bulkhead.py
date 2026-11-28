@@ -31,8 +31,13 @@ class Bulkhead:
             self._lock = threading.Lock()
             self._count = 0
 
-    def acquire(self) -> bool:
-        """Try to acquire a slot. Returns True if successful."""
+    def acquire(self, max_wait: Optional[float] = None) -> bool:
+        """Try to acquire a slot. Returns True if successful.
+
+        ``max_wait``, when given, caps this call's wait below the configured
+        one (used to keep the wait inside the caller's effective deadline).
+        A bulkhead configured with ``max_wait=0`` never waits.
+        """
         if self._lock is not None:
             with self._lock:
                 if self._count >= self._max_concurrent:
@@ -40,7 +45,10 @@ class Bulkhead:
                 self._count += 1
                 return True
         assert self._semaphore is not None
-        return self._semaphore.acquire(timeout=self._max_wait)
+        wait = self._max_wait
+        if max_wait is not None and max_wait < wait:
+            wait = max(0.0, max_wait)
+        return self._semaphore.acquire(timeout=wait)
 
     def release(self) -> None:
         """Release a slot."""
@@ -74,10 +82,18 @@ class AsyncBulkhead:
             self._loop_id = loop_id
         return self._semaphore
 
-    async def acquire(self) -> bool:
-        """Try to acquire a slot. Returns True if successful."""
+    async def acquire(self, max_wait: Optional[float] = None) -> bool:
+        """Try to acquire a slot. Returns True if successful.
+
+        ``max_wait``, when given, caps this call's wait below the configured
+        one (used to keep the wait inside the caller's effective deadline).
+        A bulkhead configured with ``max_wait=0`` never waits.
+        """
         sem = self._get_semaphore()
-        if self._config.max_wait <= 0:
+        wait = self._config.max_wait
+        if max_wait is not None and max_wait < wait:
+            wait = max(0.0, max_wait)
+        if wait <= 0:
             # locked() returns True when no slots available (_value == 0).
             # Safe in asyncio's cooperative model: no other coroutine runs between
             # locked() and acquire() since there's no yield point in between.
@@ -87,7 +103,7 @@ class AsyncBulkhead:
             await sem.acquire()
             return True
         try:
-            await asyncio.wait_for(sem.acquire(), timeout=self._config.max_wait)
+            await asyncio.wait_for(sem.acquire(), timeout=wait)
             return True
         except asyncio.TimeoutError:
             return False

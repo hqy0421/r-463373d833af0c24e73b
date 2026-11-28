@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Nested deadline inheritance: a protected call made inside another protected call uses the earlier of its own total deadline and the enclosing call's remaining budget. Bulkhead waits, retry sleeps and the start of new attempts all follow that effective deadline, so a nested call never starts a retry wait or a fallback that could only finish after the outer budget is spent. Independent calls inherit nothing, and the context is cleared when a call returns, raises or is cancelled.
+
+### Fixed
+- A nested call's `ResilienceTimeoutError` propagates through the enclosing call's own timeout machinery unchanged instead of being re-wrapped as the outer call's per-attempt timeout.
+- A sync call whose attempt times out but keeps running in the background now keeps its bulkhead slot until the worker actually exits, so the concurrency count stays honest. Before, the slot was released while the worker still ran.
+
 ## [0.5.0] - 2026-11-14
 
 ### Added
